@@ -75,6 +75,16 @@ def parse_jp_date(date_str_raw, year):
     return date_str_raw.strip(), ""
 
 
+# 按日期倒序排列：标准 YYYY-MM-DD 最新在前，异常非日期文本放最后，同一天内保持原顺序
+def sort_rows_by_date_desc(rows):
+    def _sort_key(row):
+        date_val = str(row[0]).strip() if len(row) >= 1 else ""
+        is_iso = 1 if re.fullmatch(r'\d{4}-\d{2}-\d{2}', date_val) else 0
+        return (is_iso, date_val if is_iso else "")
+
+    return sorted(rows, key=_sort_key, reverse=True)
+
+
 # 自动修复 Sheet 1 中已写入的异常日期格式并去重
 def repair_existing_rows(existing_data, default_year):
     if len(existing_data) <= 1:
@@ -209,6 +219,7 @@ if REPROCESS_HISTORY:
         default_year = str(datetime.now().year)
 
         reprocessed_rows = []
+        seen_keys = set()
         for row in rows:
             # row 格式预期为: [date, day_of_week, dish, old_ingredient]
             if len(row) >= 3:
@@ -218,14 +229,18 @@ if REPROCESS_HISTORY:
                     date = fixed_date
                     if not weekday and fixed_weekday:
                         weekday = fixed_weekday
-                new_ingredients = extract_ingredients(dish)
-                for ing in new_ingredients:
-                    reprocessed_rows.append([date, weekday, dish, ing])
+                for ing in extract_ingredients(dish):
+                    key = (date, dish, ing)
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        reprocessed_rows.append([date, weekday, dish, ing])
 
-        # 清空并重新写入 Sheet 1
+        reprocessed_rows = sort_rows_by_date_desc(reprocessed_rows)
+
+        # 清空并重新写入 Sheet 1（按日期倒序）
         sheet1.clear()
         sheet1.append_rows([header] + reprocessed_rows)
-        print(f"历史数据重洗完毕，共生成 {len(reprocessed_rows)} 条明细！")
+        print(f"历史数据重洗完毕（已去重并按日期倒序），共生成 {len(reprocessed_rows)} 条明细！")
 else:
     # 正常流程：去网页抓取新菜单
     url = "https://tohan-corp.com/week-menu/"
@@ -260,23 +275,38 @@ else:
                         for ing in extract_ingredients(cleaned_line):
                             scraped_rows.append([formatted_date, weekday, cleaned_line, ing])
 
-    # 先自动修复 Sheet 1 里可能存在的异常日期格式，避免去重失效产生重复行
+    # 读取并先修复历史异常日期、去重
     existing_data = sheet1.get_all_values()
-    existing_data, needs_update = repair_existing_rows(existing_data, current_year)
-    if needs_update:
+    header = existing_data[0] if existing_data else ["date", "day_of_week", "dish", "ingredient"]
+    original_rows = existing_data[1:] if len(existing_data) > 1 else []
+
+    repaired_data, needs_update = repair_existing_rows(existing_data, current_year)
+    existing_rows = repaired_data[1:] if len(repaired_data) > 1 else []
+
+    # 增量去重（同时避免单次抓取内容自身重复）
+    existing_set = {(row[0], row[2], row[3]) for row in existing_rows if len(row) >= 4}
+    new_rows = []
+    for row in scraped_rows:
+        key = (row[0], row[2], row[3])
+        if key not in existing_set:
+            existing_set.add(key)
+            new_rows.append(row)
+
+    # 合并并按日期倒序排列
+    sorted_rows = sort_rows_by_date_desc(existing_rows + new_rows)
+    needs_order_update = (sorted_rows != original_rows)
+
+    if needs_update or new_rows or needs_order_update:
         sheet1.clear()
-        sheet1.append_rows(existing_data)
-        print("已自动修复 Sheet 1 中的异常日期格式并完成去重。")
-
-    # 增量追加去重
-    existing_set = {(row[0], row[2], row[3]) for row in existing_data[1:] if len(row) >= 4}
-
-    new_rows = [row for row in scraped_rows if (row[0], row[2], row[3]) not in existing_set]
-    if new_rows:
-        sheet1.append_rows(new_rows)
-        print(f"成功追加了 {len(new_rows)} 条新数据到 Sheet 1")
+        sheet1.append_rows([header] + sorted_rows)
+        if needs_update:
+            print("已自动修复 Sheet 1 中的异常日期格式并去重。")
+        if new_rows:
+            print(f"成功新增 {len(new_rows)} 条数据，Sheet 1 已按日期倒序排列。")
+        else:
+            print("没有新数据，Sheet 1 已按日期倒序重新排列。")
     else:
-        print("没有发现需要补充的新数据")
+        print("没有发现需要补充的新数据（当前已是日期倒序）")
 
 # ==================== 统一刷新统计 Sheet 2 和 Sheet 3 ====================
 all_data = sheet1.get_all_records()
@@ -286,7 +316,7 @@ if not df.empty:
     df = df.rename(columns={"日期": "date", "菜品名称": "dish", "食材": "ingredient", "ingredients": "ingredient"})
 
     if 'date' in df.columns and 'dish' in df.columns:
-        # Sheet 2：菜品出现次数统计
+        # Sheet 2：菜品出现次数统计（默认按出现次数倒序）
         df_dish_unique = df[['date', 'dish']].drop_duplicates()
         dish_counts = df_dish_unique['dish'].value_counts().reset_index()
         dish_counts.columns = ['菜品名称', '出现次数']
@@ -299,7 +329,7 @@ if not df.empty:
         sheet2.clear()
         sheet2.append_rows([["菜品名称", "出现次数"]] + [[r['菜品名称'], int(r['出现次数'])] for _, r in dish_counts.iterrows()])
 
-        # Sheet 3：按月食材频率统计
+        # Sheet 3：按月食材频率统计（按月份倒序，同月内按出现频率倒序）
         df['date_parsed'] = pd.to_datetime(df['date'], format='mixed', errors='coerce')
         invalid_dates = df.loc[df['date_parsed'].isna(), 'date'].unique().tolist()
         if invalid_dates:
@@ -308,6 +338,7 @@ if not df.empty:
         df_valid = df.dropna(subset=['date_parsed']).copy()
         df_valid['月份'] = df_valid['date_parsed'].dt.to_period('M').astype(str)
         ing_freq = df_valid.groupby(['月份', 'ingredient']).size().reset_index(name='出现频率')
+        ing_freq = ing_freq.sort_values(by=['月份', '出现频率', 'ingredient'], ascending=[False, False, True])
         ing_freq.columns = ['月份', '食材', '出现频率']
 
         try:
